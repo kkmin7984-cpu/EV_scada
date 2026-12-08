@@ -4,6 +4,8 @@ gemini_scada.py
 LS ELECTRIC XGB (XBL-EMTA) 6층 승강기 3D CAD Web SCADA (포트 8001)
 - 상단 3단 레이아웃: [1] 3D CAD 디지털 트윈 | [2] 실시간 PLC 상태 & 제어반 | [3] 동작 이력 & SQLite DB
 - 하단 스크롤 영역: [4] 실시간 주파수·위치 트렌드 차트 | [5] 도어·제어판단 I/O 진단 패널 | [6] DB 기반 층별 운행 통계 & 예방보전
+- 통신 안정화: timeout=2.0, retries=0, 프레임 간 15ms 대기, 오류 시 즉시 소켓 초기화
+- 자동 문서화: 5분 간격 일일/누적 가동 보고서 CSV 자동 갱신 (make_report.py 연동)
 """
 import csv
 import io
@@ -18,6 +20,11 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from pymodbus.client import ModbusTcpClient
+
+try:
+    import make_report
+except ImportError:
+    make_report = None
 
 PORT = 8001
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -284,7 +291,7 @@ def track_state_changes():
 
 
 # ==========================================
-# PLC Modbus TCP 통신 워커
+# PLC Modbus TCP 통신 워커 (안정화 버전)
 # ==========================================
 def _call_mb(fn: Any, *args: Any, **kwargs: Any) -> Any:
     for kw in ("device_id", "slave", "unit"):
@@ -309,12 +316,19 @@ class PlcWorker:
 
     def ensure_conn(self) -> bool:
         if self.client is None:
-            self.client = ModbusTcpClient(str(state["ip"]), port=int(state["port"]), timeout=1.0)
+            # timeout 확대 + retries=0으로 동일 소켓 내 중복 요청(transaction_id 꼬임) 방지
+            self.client = ModbusTcpClient(
+                str(state["ip"]),
+                port=int(state["port"]),
+                timeout=2.0,
+                retries=0,
+            )
         if not self.client.connected:
             ok = self.client.connect()
             if not ok:
                 state["connected"] = False
                 state["error"] = f"PLC 연결 실패 ({state['ip']}:{state['port']})"
+                self.close()
                 return False
         return True
 
@@ -329,7 +343,11 @@ class PlcWorker:
                 return False
             try:
                 res = _call_mb(self.client.write_coil, addr, bool(val))
-                return not res.isError()
+                if res.isError():
+                    state["error"] = f"FC05 쓰기 오류 (addr={addr})"
+                    self.close()
+                    return False
+                return True
             except Exception as e:
                 state["error"] = str(e)
                 self.close()
@@ -340,41 +358,47 @@ class PlcWorker:
             sim_step()
             track_state_changes()
             return
+
         t0 = time.perf_counter()
         with plc_lock:
-            if not self.ensure_conn() or self.client is None:
-                track_state_changes()
-                return
-            try:
-                rb = _call_mb(self.client.read_discrete_inputs, 0, count=256)
-                if rb.isError():
-                    raise RuntimeError("FC02 읽기 오류")
-                bits = [1 if b else 0 for b in rb.bits[:256]]
-
-                rw = _call_mb(self.client.read_input_registers, 0, count=13)
-                if rw.isError():
-                    raise RuntimeError("FC04(D0~D12) 읽기 오류")
-                d_map: dict[int, int] = dict(state["D"])
-                for i, v in enumerate(rw.registers):
-                    d_map[i] = int(v)
-
+            if self.ensure_conn() and self.client is not None:
                 try:
-                    rv = _call_mb(self.client.read_input_registers, 1000, count=7)
-                    if not rv.isError():
-                        for i, v in enumerate(rv.registers):
-                            d_map[1000 + i] = int(v)
-                except Exception:
-                    pass
+                    # 1) 입력 비트 256개 (FC02)
+                    rb = _call_mb(self.client.read_discrete_inputs, 0, count=256)
+                    if rb.isError():
+                        raise RuntimeError("FC02 읽기 오류")
+                    bits = [1 if b else 0 for b in rb.bits[:256]]
 
-                state["bits"] = bits
-                state["D"] = d_map
-                state["connected"] = True
-                state["error"] = ""
-                state["rtt_ms"] = round((time.perf_counter() - t0) * 1000, 1)
-            except Exception as e:
-                state["connected"] = False
-                state["error"] = str(e)
-                self.close()
+                    # XBL-EMTA 연속 패킷 처리 여유 간격 (15ms)
+                    time.sleep(0.015)
+
+                    # 2) 기본 레지스터 D0~D12 (FC04)
+                    rw = _call_mb(self.client.read_input_registers, 0, count=13)
+                    if rw.isError():
+                        raise RuntimeError("FC04(D0~D12) 읽기 오류")
+                    d_map: dict[int, int] = dict(state["D"])
+                    for i, v in enumerate(rw.registers):
+                        d_map[i] = int(v)
+
+                    time.sleep(0.015)
+
+                    # 3) 인버터 레지스터 D1000~D1006 (FC04) — 오류 시 소켓 정리
+                    rv = _call_mb(self.client.read_input_registers, 1000, count=7)
+                    if rv.isError():
+                        raise RuntimeError("FC04(D1000~D1006) 읽기 오류")
+                    for i, v in enumerate(rv.registers):
+                        d_map[1000 + i] = int(v)
+
+                    state["bits"] = bits
+                    state["D"] = d_map
+                    state["connected"] = True
+                    state["error"] = ""
+                    state["rtt_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+                except Exception as e:
+                    state["connected"] = False
+                    state["error"] = str(e)
+                    self.close()
+
         track_state_changes()
 
 
@@ -509,8 +533,29 @@ def bg_loop():
         for b in expired:
             hold_bits.pop(b, None)
             worker.write_bit(b, 0)
+
         worker.poll_once()
-        time.sleep(0.12)
+
+        # 정상 연결 시 0.20초 폴링, 끊김 상태에서는 0.80초 대기 후 재연결(과부하 방지)
+        if state["mode"] == "plc" and not state["connected"]:
+            time.sleep(0.80)
+        else:
+            time.sleep(0.20)
+
+
+def auto_report_loop(interval_sec: int = 300):
+    """주기적으로 일일 및 누적 가동 보고서(CSV)를 자동 생성"""
+    if make_report is None:
+        return
+    while True:
+        time.sleep(interval_sec)
+        try:
+            make_report.generate_report()    # 일일 보고서 (daily_report_YYYYMMDD.csv)
+            make_report.generate_report("")  # 전체 누적 보고서 (daily_report_ALL.csv)
+        except PermissionError:
+            pass
+        except Exception as e:
+            print(f"[자동 보고서 오류] {e}")
 
 
 # ==========================================
@@ -1466,5 +1511,6 @@ if __name__ == "__main__":
     init_db()
     add_log("시스템", "SCADA 서버 시작")
     threading.Thread(target=bg_loop, daemon=True).start()
+    threading.Thread(target=auto_report_loop, args=(300,), daemon=True).start()
     print(f"[SCADA 시작] http://localhost:{PORT}  (GLB: {GLB_PATH}, DB: {DB_PATH})")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
