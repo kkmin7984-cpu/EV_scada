@@ -57,7 +57,7 @@ def generate_report(target_date: str | None = None):
         if cat == "운행":
             if "상승 운행" in msg or "하강 운행" in msg:
                 start_ts = dt
-            elif "도착" in msg:
+            elif "도착 (정위치 완료)" in msg:
                 if fl in arrivals:
                     arrivals[fl] += 1
                 if start_ts is not None:

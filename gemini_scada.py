@@ -1,145 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-make_report.py
-scada_history.db를 분석해 엑셀에서 바로 열리는 일일/누적 가동 보고서(CSV)를 docs 폴더에 생성합니다.
-- 총 도착 운행 횟수, 외부 물리 호출(P40~P49), 내부 호출(M11~M16), 에러 횟수, 정상 가동률(%), 에러율(%)
-- 평균 주행 사이클 타임(출발 -> 도착 소요 시간)
-- 1F~6F 층별 도착 · 외부 물리 호출 · 내부 호출 빈도
-"""
-import csv
-import os
-import sqlite3
-from datetime import datetime
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "scada_history.db")
-DOCS_DIR = os.path.join(BASE_DIR, "docs")
-
-
-def generate_report(target_date: str | None = None):
-    if not os.path.exists(DB_PATH):
-        print(f"[오류] DB 파일이 없습니다: {DB_PATH}")
-        return
-
-    # 날짜 미지정 시 오늘 날짜 기준 (전체 기간을 보려면 target_date="")
-    if target_date is None:
-        target_date = datetime.now().strftime("%Y-%m-%d")
-
-    conn = sqlite3.connect(DB_PATH)
-    if target_date:
-        rows = conn.execute(
-            "SELECT id, ts, category, floor, message, freq FROM event_logs WHERE ts LIKE ? ORDER BY id ASC",
-            (f"{target_date}%",),
-        ).fetchall()
-        label = target_date
-    else:
-        rows = conn.execute(
-            "SELECT id, ts, category, floor, message, freq FROM event_logs ORDER BY id ASC"
-        ).fetchall()
-        label = "ALL"
-    conn.close()
-
-    if not rows:
-        print(f"[안내] '{label}' 조건에 해당하는 DB 기록이 없습니다.")
-        return
-
-    arrivals = {f"{f}F": 0 for f in range(1, 7)}
-    ext_calls = {f"{f}F": 0 for f in range(1, 7)}
-    int_calls = {f"{f}F": 0 for f in range(1, 7)}
-    door_opens = 0
-    error_cnt = 0
-    cycle_times: list[float] = []
-    start_ts: datetime | None = None
-
-    for _, ts_str, cat, fl, msg, _ in rows:
-        dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-
-        if cat == "운행":
-            if "상승 운행" in msg or "하강 운행" in msg:
-                start_ts = dt
-            elif "도착" in msg:
-                if fl in arrivals:
-                    arrivals[fl] += 1
-                if start_ts is not None:
-                    sec = (dt - start_ts).total_seconds()
-                    if 0 < sec <= 120:
-                        cycle_times.append(sec)
-                    start_ts = None
-        elif cat == "제어":
-            for f in range(1, 7):
-                if msg.startswith(f"{f}층 호출"):
-                    if "[외부" in msg:
-                        ext_calls[f"{f}F"] += 1
-                    else:
-                        int_calls[f"{f}F"] += 1
-        elif cat == "도어" and "열림" in msg:
-            door_opens += 1
-        elif cat == "에러":
-            error_cnt += 1
-
-    total_runs = sum(arrivals.values())
-    total_ext = sum(ext_calls.values())
-    total_int = sum(int_calls.values())
-    denom = total_runs + error_cnt
-    uptime_pct = (total_runs / denom * 100.0) if denom > 0 else 100.0
-    error_pct = (error_cnt / denom * 100.0) if denom > 0 else 0.0
-    avg_cycle = (sum(cycle_times) / len(cycle_times)) if cycle_times else 0.0
-
-    os.makedirs(DOCS_DIR, exist_ok=True)
-    out_name = f"daily_report_{label.replace('-', '')}.csv"
-    out_path = os.path.join(DOCS_DIR, out_name)
-
-    # 엑셀 한글 깨짐 방지를 위해 UTF-8 BOM(\ufeff) 포함 저장
-    with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["[6층 승강기 SCADA 일일 가동 보고서]"])
-        w.writerow(["보고서 기준일", label])
-        w.writerow(["생성 시각", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
-        w.writerow([])
-
-        w.writerow(["1. 핵심 설비 지표 (KPI)", "수치", "비고"])
-        w.writerow(["총 도착 운행 횟수", f"{total_runs} 회", "정상 정위치 완료 기준"])
-        w.writerow(["외부 물리 호출 횟수", f"{total_ext} 회", "승강장 버튼(P40~P49) 접점 노후화 지표"])
-        w.writerow(["내부 호출 횟수", f"{total_int} 회", "HMI·웹 SCADA(M11~M16) 목적지 호출"])
-        w.writerow(["도어 누적 개폐 횟수", f"{door_opens} 회", "공압 실린더/솔밸브 예방보전 지표"])
-        w.writerow(["에러 / 비상정지 건수", f"{error_cnt} 건", "비상정지(P4F), 문열림(D12=2) 등"])
-        w.writerow(["정상 가동률", f"{uptime_pct:.1f} %", "정상운행 / (정상운행 + 에러)"])
-        w.writerow(["에러율", f"{error_pct:.1f} %", "에러 / (정상운행 + 에러)"])
-        w.writerow(["평균 주행 사이클 타임", f"{avg_cycle:.2f} 초", f"유효 측정 {len(cycle_times)}건 평균"])
-        w.writerow([])
-
-        w.writerow(["2. 층별 가동 통계", "도착 횟수", "외부 물리 호출(P40~49)", "내부 호출(M11~16)", "총 호출 횟수"])
-        for fl_key in [f"{f}F" for f in range(1, 7)]:
-            e_cnt = ext_calls[fl_key]
-            i_cnt = int_calls[fl_key]
-            w.writerow([fl_key, arrivals[fl_key], e_cnt, i_cnt, e_cnt + i_cnt])
-        w.writerow([])
-
-        w.writerow(["3. 상세 동작 로그 (원본)"])
-        w.writerow(["ID", "동작 시각", "구분", "층", "동작 내용", "주파수"])
-        w.writerows(rows)
-
-    print(f"[완료] 가동 보고서 생성됨: {out_path}")
-    print(
-        f"  - 운행: {total_runs}회 | 외부호출: {total_ext}회 | 내부호출: {total_int}회 "
-        f"| 에러: {error_cnt}건 | 가동률: {uptime_pct:.1f}% | 평균 주행: {avg_cycle:.2f}초"
-    )
-
-
-if __name__ == "__main__":
-    # 오늘 날짜 보고서 및 전체 누적 보고서를 docs 폴더에 생성
-    generate_report()
-    generate_report("")
-2. gemini_scada.py (웹 CSV 저장 → docs 폴더 + 통신 안정화 + 3분할 통계 + 자동 보고서)
-Python
-# -*- coding: utf-8 -*-
-"""
 gemini_scada.py
 LS ELECTRIC XGB (XBL-EMTA) 6층 승강기 3D CAD Web SCADA (포트 8001)
 - 상단 3단 레이아웃: [1] 3D CAD 디지털 트윈 | [2] 실시간 PLC 상태 & 제어반 | [3] 동작 이력 & SQLite DB
 - 하단 스크롤 영역: [4] 실시간 주파수·위치 트렌드 차트 | [5] 도어·제어판단 I/O 진단 패널 | [6] DB 기반 층별 운행 통계 & 예방보전
 - 통신 안정화: timeout=2.0, retries=0, 프레임 간 15ms 대기, 오류 시 즉시 소켓 초기화
 - 분리 집계: 층별 도착(D10=3) / 외부 물리 호출(P40~P49·M20~M29) / 내부 호출(M11~M16·M30~M35)
+- 화면 비우기 분리: 상단 화면 비우기 시 event_logs 원본과 하단 PM 통계는 100% 보존 (log_view_since_id만 갱신)
+- 층별 PM 리셋: 선택한 층의 교체 기준 시각(pm_baselines)만 갱신
 - 자동 문서화 & CSV 저장: 5분 간격 일일/누적 보고서 및 웹 CSV 저장 모두 docs 폴더에 기록
 """
 import csv
@@ -166,6 +34,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 GLB_PATH = os.path.join(BASE_DIR, "Elevator_ASM.glb")
 DB_PATH = os.path.join(BASE_DIR, "scada_history.db")
 DOCS_DIR = os.path.join(BASE_DIR, "docs")
+EPOCH_TS = "1970-01-01 00:00:00"
 
 ALLOWED_WRITE_BITS = {17, 18, 19, 20, 21, 22, 80, 82, 83, 84, 85, 86, 87, 88}
 
@@ -238,7 +107,7 @@ hold_bits: dict[int, float] = {}
 
 
 # ==========================================
-# SQLite 동작 이력 & 통계 데이터베이스
+# SQLite 동작 이력 · 층별 PM 기준점 · 화면 설정 DB
 # ==========================================
 def init_db():
     with db_lock:
@@ -255,8 +124,42 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pm_baselines (
+                floor TEXT PRIMARY KEY,
+                reset_ts TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                val TEXT NOT NULL
+            )
+            """
+        )
+        for f in range(1, 7):
+            conn.execute(
+                "INSERT OR IGNORE INTO pm_baselines (floor, reset_ts) VALUES (?, ?)",
+                (f"{f}F", EPOCH_TS),
+            )
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, val) VALUES ('log_view_since_id', '0')"
+        )
         conn.commit()
         conn.close()
+
+
+def _get_log_view_since_id(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT val FROM app_settings WHERE key='log_view_since_id'"
+    ).fetchone()
+    try:
+        return int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _current_floor_str() -> str:
@@ -287,25 +190,95 @@ def add_log(category: str, message: str, floor: str | None = None, freq: str | N
         conn.close()
 
 
+def normalize_floor_key(raw_floor: Any) -> str | None:
+    s = str(raw_floor or "").strip().upper()
+    if s in {"1", "1F"}:
+        return "1F"
+    if s in {"2", "2F"}:
+        return "2F"
+    if s in {"3", "3F"}:
+        return "3F"
+    if s in {"4", "4F"}:
+        return "4F"
+    if s in {"5", "5F"}:
+        return "5F"
+    if s in {"6", "6F"}:
+        return "6F"
+    return None
+
+
+def reset_floor_pm(floor_key: str) -> str:
+    """원본 event_logs는 유지한 채 선택된 층의 교체 기준 시각(pm_baselines)만 갱신"""
+    now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            """
+            INSERT INTO pm_baselines (floor, reset_ts) VALUES (?, ?)
+            ON CONFLICT(floor) DO UPDATE SET reset_ts = excluded.reset_ts
+            """,
+            (floor_key, now_ts),
+        )
+        conn.commit()
+        conn.close()
+    add_log("시스템", f"{floor_key} 예방보전(PM) 카운터 리셋 (교체 기준: {now_ts})", floor=floor_key, freq="0.0 Hz")
+    return now_ts
+
+
+def clear_log_view() -> int:
+    """원본 DB(event_logs)와 층별 PM 통계는 그대로 두고 화면 표시 기준 ID만 현재 최신 ID로 이동"""
+    add_log("시스템", "동작 이력 화면 비움 (원본 DB 및 PM 통계 유지)", freq="0.0 Hz")
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        max_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM event_logs").fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, val) VALUES ('log_view_since_id', ?)
+            ON CONFLICT(key) DO UPDATE SET val = excluded.val
+            """,
+            (str(max_id),),
+        )
+        conn.commit()
+        conn.close()
+    return int(max_id)
+
+
+def restore_log_view():
+    """숨겨진 이전 동작 이력을 화면에 다시 모두 표시"""
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, val) VALUES ('log_view_since_id', '0')
+            ON CONFLICT(key) DO UPDATE SET val = '0'
+            """
+        )
+        conn.commit()
+        conn.close()
+
+
 def query_logs(category: str = "ALL", limit: int = 120) -> dict[str, Any]:
     today_prefix = datetime.now().strftime("%Y-%m-%d") + "%"
     with db_lock:
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
+        since_id = _get_log_view_since_id(conn)
+
         if category and category != "ALL":
             rows = conn.execute(
-                "SELECT id, ts, category, floor, message, freq FROM event_logs WHERE category=? ORDER BY id DESC LIMIT ?",
-                (category, limit),
+                "SELECT id, ts, category, floor, message, freq FROM event_logs WHERE id>? AND category=? ORDER BY id DESC LIMIT ?",
+                (since_id, category, limit),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT id, ts, category, floor, message, freq FROM event_logs ORDER BY id DESC LIMIT ?",
-                (limit,),
+                "SELECT id, ts, category, floor, message, freq FROM event_logs WHERE id>? ORDER BY id DESC LIMIT ?",
+                (since_id, limit),
             ).fetchall()
 
+        # 상단 DB 통계 카드는 화면 비우기 여부와 무관하게 원본 DB 전체 기준 유지
         total_count = conn.execute("SELECT COUNT(*) FROM event_logs").fetchone()[0]
         today_runs = conn.execute(
-            "SELECT COUNT(*) FROM event_logs WHERE ts LIKE ? AND category='운행' AND message LIKE '%도착%'",
+            "SELECT COUNT(*) FROM event_logs WHERE ts LIKE ? AND category='운행' AND message LIKE '%도착 (정위치 완료)%'",
             (today_prefix,),
         ).fetchone()[0]
         error_count = conn.execute(
@@ -315,6 +288,7 @@ def query_logs(category: str = "ALL", limit: int = 120) -> dict[str, Any]:
 
     return {
         "db_file": os.path.basename(DB_PATH),
+        "since_id": since_id,
         "total_count": total_count,
         "today_runs": today_runs,
         "error_count": error_count,
@@ -323,31 +297,40 @@ def query_logs(category: str = "ALL", limit: int = 120) -> dict[str, Any]:
 
 
 def query_stats() -> dict[str, Any]:
-    """DB 기반 1~6층 도착 · 외부 물리 호출(P40~P49) · 내부 호출(M11~M16) 및 예방보전 집계"""
+    """층별 pm_baselines 교체 기준 시각 이후의 도착 · 외부 물리 호출 · 내부 호출 집계 (원본 DB 기준)"""
     arrivals = {f"{f}F": 0 for f in range(1, 7)}
     ext_calls = {f"{f}F": 0 for f in range(1, 7)}
     int_calls = {f"{f}F": 0 for f in range(1, 7)}
+    baselines = {f"{f}F": EPOCH_TS for f in range(1, 7)}
 
     with db_lock:
         conn = sqlite3.connect(DB_PATH)
-        for fl, cnt in conn.execute(
-            "SELECT floor, COUNT(*) FROM event_logs WHERE category='운행' AND message LIKE '%도착%' GROUP BY floor"
-        ).fetchall():
-            if fl in arrivals:
-                arrivals[fl] = int(cnt)
+        for fl, r_ts in conn.execute("SELECT floor, reset_ts FROM pm_baselines").fetchall():
+            if fl in baselines and r_ts:
+                baselines[fl] = str(r_ts)
 
         for f in range(1, 7):
+            fl_key = f"{f}F"
+            b_ts = baselines[fl_key]
+
+            arr_cnt = conn.execute(
+                "SELECT COUNT(*) FROM event_logs WHERE floor=? AND ts>? AND category='운행' AND message LIKE '%도착 (정위치 완료)%'",
+                (fl_key, b_ts),
+            ).fetchone()[0]
+
             ext_cnt = conn.execute(
-                "SELECT COUNT(*) FROM event_logs WHERE category='제어' AND message LIKE ?",
-                (f"{f}층 호출 [외부%",),
+                "SELECT COUNT(*) FROM event_logs WHERE ts>? AND category='제어' AND message LIKE ?",
+                (b_ts, f"{f}층 호출 [외부%"),
             ).fetchone()[0]
-            # 기존 DB에 쌓인 'N층 호출 (M1x) 입력' 이력도 내부 호출로 호환 집계
+
             int_cnt = conn.execute(
-                "SELECT COUNT(*) FROM event_logs WHERE category='제어' AND (message LIKE ? OR message LIKE ?)",
-                (f"{f}층 호출 [내부%", f"{f}층 호출 (M1%"),
+                "SELECT COUNT(*) FROM event_logs WHERE ts>? AND category='제어' AND (message LIKE ? OR message LIKE ?)",
+                (b_ts, f"{f}층 호출 [내부%", f"{f}층 호출 (M1%"),
             ).fetchone()[0]
-            ext_calls[f"{f}F"] = int(ext_cnt)
-            int_calls[f"{f}F"] = int(int_cnt)
+
+            arrivals[fl_key] = int(arr_cnt)
+            ext_calls[fl_key] = int(ext_cnt)
+            int_calls[fl_key] = int(int_cnt)
 
         total_arrivals = sum(arrivals.values())
         total_ext_calls = sum(ext_calls.values())
@@ -369,6 +352,7 @@ def query_stats() -> dict[str, Any]:
         "ext_calls": ext_calls,
         "int_calls": int_calls,
         "calls": calls,
+        "baselines": baselines,
         "total_arrivals": int(total_arrivals),
         "total_ext_calls": int(total_ext_calls),
         "total_int_calls": int(total_int_calls),
@@ -391,15 +375,6 @@ def export_logs_csv() -> bytes:
     writer.writerow(["ID", "동작 시각", "구분", "층", "동작 내용", "주파수"])
     writer.writerows(rows)
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
-
-
-def clear_logs():
-    with db_lock:
-        conn = sqlite3.connect(DB_PATH)
-        conn.execute("DELETE FROM event_logs")
-        conn.commit()
-        conn.close()
-    add_log("시스템", "동작 이력 데이터베이스 초기화됨")
 
 
 def track_state_changes():
@@ -475,7 +450,7 @@ def track_state_changes():
 
     now_mono = time.monotonic()
 
-    # 1) 외부 물리 버튼(P40~P49) 감지 — 짧은 누름 누락 방지를 위해 외부 래치(M20~M29) 상승도 함께 감시
+    # 1) 외부 물리 버튼(P40~P49) 감지
     prev_ext_raw = prev_snap.get("ext_raw", [False] * 10)
     prev_ext_latch = prev_snap.get("ext_latch", [False] * 10)
     for i in range(10):
@@ -483,12 +458,12 @@ def track_state_changes():
         latch_rise = ext_latch[i] and not prev_ext_latch[i]
         if (raw_rise or latch_rise) and (now_mono - last_ext_ts[i] >= CALL_DEDUP_SEC):
             btn_fl, btn_lbl = EXT_BTN_MAP[i]
-            add_log("제어", f"{btn_fl}층 호출 [외부 {btn_lbl}]")
+            add_log("제어", f"{btn_fl}층 호출 [외부 {btn_lbl}]", floor=f"{btn_fl}F")
             last_ext_ts[i] = now_mono
     prev_snap["ext_raw"] = ext_raw
     prev_snap["ext_latch"] = ext_latch
 
-    # 2) 내부 호출(M11~M16 · HMI & 웹 SCADA 공통) 감지 — 내부 래치(M30~M35) 상승 포함
+    # 2) 내부 호출(M11~M16 · HMI & 웹 SCADA 공통) 감지
     prev_int_raw = prev_snap.get("int_raw", [False] * 6)
     prev_int_latch = prev_snap.get("int_latch", [False] * 6)
     for i in range(6):
@@ -496,7 +471,7 @@ def track_state_changes():
         latch_rise = int_latch[i] and not prev_int_latch[i]
         if (raw_rise or latch_rise) and (now_mono - last_int_ts[i] >= CALL_DEDUP_SEC):
             fl_num = i + 1
-            add_log("제어", f"{fl_num}층 호출 [내부 M1{fl_num}]")
+            add_log("제어", f"{fl_num}층 호출 [내부 M1{fl_num}]", floor=f"{fl_num}F")
             last_int_ts[i] = now_mono
     prev_snap["int_raw"] = int_raw
     prev_snap["int_latch"] = int_latch
@@ -528,7 +503,6 @@ class PlcWorker:
 
     def ensure_conn(self) -> bool:
         if self.client is None:
-            # timeout 확대 + retries=0으로 동일 소켓 내 중복 요청(transaction_id 꼬임) 방지
             self.client = ModbusTcpClient(
                 str(state["ip"]),
                 port=int(state["port"]),
@@ -575,16 +549,13 @@ class PlcWorker:
         with plc_lock:
             if self.ensure_conn() and self.client is not None:
                 try:
-                    # 1) 입력 비트 256개 (FC02)
                     rb = _call_mb(self.client.read_discrete_inputs, 0, count=256)
                     if rb.isError():
                         raise RuntimeError("FC02 읽기 오류")
                     bits = [1 if b else 0 for b in rb.bits[:256]]
 
-                    # XBL-EMTA 연속 패킷 처리 여유 간격 (15ms)
                     time.sleep(0.015)
 
-                    # 2) 기본 레지스터 D0~D12 (FC04)
                     rw = _call_mb(self.client.read_input_registers, 0, count=13)
                     if rw.isError():
                         raise RuntimeError("FC04(D0~D12) 읽기 오류")
@@ -594,7 +565,6 @@ class PlcWorker:
 
                     time.sleep(0.015)
 
-                    # 3) 인버터 레지스터 D1000~D1006 (FC04) — 오류 시 소켓 정리
                     rv = _call_mb(self.client.read_input_registers, 1000, count=7)
                     if rv.isError():
                         raise RuntimeError("FC04(D1000~D1006) 읽기 오류")
@@ -748,7 +718,6 @@ def bg_loop():
 
         worker.poll_once()
 
-        # 정상 연결 시 0.20초 폴링, 끊김 상태에서는 0.80초 대기 후 재연결(과부하 방지)
         if state["mode"] == "plc" and not state["connected"]:
             time.sleep(0.80)
         else:
@@ -756,14 +725,13 @@ def bg_loop():
 
 
 def auto_report_loop(interval_sec: int = 300):
-    """주기적으로 docs 폴더에 일일 및 누적 가동 보고서(CSV)를 자동 생성"""
     if make_report is None:
         return
     while True:
         time.sleep(interval_sec)
         try:
-            make_report.generate_report()    # docs/daily_report_YYYYMMDD.csv
-            make_report.generate_report("")  # docs/daily_report_ALL.csv
+            make_report.generate_report()
+            make_report.generate_report("")
         except PermissionError:
             pass
         except Exception as e:
@@ -893,7 +861,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .f-btn.on { background: #0284c7; border-color: #38bdf8; color: #fff; }
   .act-btn {
     background: #1e293b; color: #e2e8f0; border: 1px solid #475569;
-    border-radius: 6px; padding: 4px 8px; font-size: 0.74rem; font-weight: 700; cursor: pointer;
+    border-radius: 6px; padding: 4px 7px; font-size: 0.73rem; font-weight: 700; cursor: pointer;
   }
   .act-btn:hover { border-color: var(--accent); }
   .act-btn.danger { background: #7f1d1d; border-color: #ef4444; }
@@ -942,9 +910,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .vfd-chip b { display: block; color: var(--accent); font-size: 0.92rem; margin-top: 2px; }
 
-  /* 하단 3: 층별 운행 통계 3분할 막대그래프 + 예방보전 */
+  /* 하단 3: 층별 운행 통계 3분할 막대그래프 + 개별 PM 리셋 */
   .bar-list { display: flex; flex-direction: column; gap: 7px; }
-  .bar-row { display: grid; grid-template-columns: 30px 1fr 94px; align-items: center; gap: 8px; font-size: 0.78rem; }
+  .bar-row { display: grid; grid-template-columns: 30px 1fr 90px 44px; align-items: center; gap: 6px; font-size: 0.78rem; }
   .bar-track {
     height: 22px; background: var(--panel2); border: 1px solid var(--border);
     border-radius: 5px; overflow: hidden; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 2px;
@@ -952,7 +920,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .bar-fill-arr { height: 4px; background: var(--accent); border-radius: 2px; transition: width 0.35s; }
   .bar-fill-ext { height: 4px; background: var(--purple); border-radius: 2px; transition: width 0.35s; }
   .bar-fill-int { height: 4px; background: var(--amber); border-radius: 2px; transition: width 0.35s; }
-  .bar-nums { text-align: right; font-family: Consolas, monospace; font-size: 0.72rem; color: var(--muted); }
+  .bar-nums { text-align: right; font-family: Consolas, monospace; font-size: 0.71rem; color: var(--muted); }
+  .pm-reset-btn {
+    background: #1e293b; color: #cbd5e1; border: 1px solid #475569;
+    border-radius: 5px; padding: 3px 6px; font-size: 0.68rem; font-weight: 700; cursor: pointer;
+  }
+  .pm-reset-btn:hover { background: #92400e; border-color: var(--amber); color: #fef3c7; }
   .maint-box {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
     padding: 8px 10px; font-size: 0.76rem; color: var(--muted); display: flex; justify-content: space-between; gap: 8px;
@@ -1061,9 +1034,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="f-btn" data-cat="도어">도어</button>
         <button class="f-btn" data-cat="에러">에러</button>
       </div>
-      <div style="display:flex;gap:5px;">
+      <div style="display:flex;gap:4px;flex-wrap:wrap;">
         <button class="act-btn" onclick="downloadCsv()">CSV 저장 (docs)</button>
-        <button class="act-btn danger" onclick="clearDbLogs()">초기화</button>
+        <button class="act-btn" onclick="restoreDbLogs()">전체 보기</button>
+        <button class="act-btn danger" onclick="clearDbLogs()">화면 비우기</button>
       </div>
     </div>
 
@@ -1122,14 +1096,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="diag-grid" id="logicBitGrid"></div>
   </div>
 
-  <!-- 하단 3: DB 기반 층별 운행 통계 & 예방보전 카운터 (도착 / 외부 / 내부 3분할) -->
+  <!-- 하단 3: DB 기반 층별 운행 통계 & 예방보전 카운터 (층별 개별 PM 리셋 지원) -->
   <div class="card">
     <div class="card-hd">
       <span>층별 운행 통계 & 예방보전 카운터</span>
-      <span style="font-size:0.74rem;color:var(--muted);">SQLite 누적 집계</span>
+      <span style="font-size:0.74rem;color:var(--muted);">pm_baselines 기준 집계</span>
     </div>
     <div class="stat-row">
-      <div class="stat"><div class="lbl">누적 도착 운행</div><div class="val" id="pmArr" style="color:var(--accent);">0회</div></div>
+      <div class="stat"><div class="lbl">유효 도착 합계</div><div class="val" id="pmArr" style="color:var(--accent);">0회</div></div>
       <div class="stat"><div class="lbl">도어 누적 개폐</div><div class="val" id="pmDoor" style="color:var(--green);">0회</div></div>
       <div class="stat"><div class="lbl">누적 에러/비상</div><div class="val" id="pmErr" style="color:var(--red);">0건</div></div>
     </div>
@@ -1140,7 +1114,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="bar-list" id="floorBarList"></div>
     <div class="maint-box">
-      <span>최근 에러 시각</span>
+      <span id="pmBaseInfo">층별 교체 기준: 전체 이력</span>
       <strong id="pmLastErr" style="color:var(--text);font-family:Consolas,monospace;">기록 없음</strong>
     </div>
   </div>
@@ -1277,11 +1251,11 @@ function buildDiagGrid(containerId, items) {
 buildDiagGrid('doorIoGrid', DOOR_IO_ITEMS);
 buildDiagGrid('logicBitGrid', LOGIC_BIT_ITEMS);
 
-// 하단 3: 6F~1F 층별 통계 3분할 막대 (도착 / 외부 물리 / 내부) 초기화
+// 하단 3: 6F~1F 층별 통계 3분할 막대 + 개별 PM 리셋 버튼 초기화
 const barList = document.getElementById('floorBarList');
 for (let f = 6; f >= 1; f--) {
   barList.innerHTML += `
-    <div class="bar-row">
+    <div class="bar-row" id="pm_row_${f}F" title="교체 기준 시각: 전체">
       <strong>${f}F</strong>
       <div class="bar-track">
         <div class="bar-fill-arr" id="bar_arr_${f}F" style="width:0%"></div>
@@ -1289,6 +1263,7 @@ for (let f = 6; f >= 1; f--) {
         <div class="bar-fill-int" id="bar_int_${f}F" style="width:0%"></div>
       </div>
       <span class="bar-nums" id="bar_txt_${f}F">0 / 0 / 0</span>
+      <button class="pm-reset-btn" onclick="resetFloorPm('${f}F')">리셋</button>
     </div>`;
 }
 
@@ -1429,6 +1404,26 @@ document.querySelectorAll('#filterBtns .f-btn').forEach(btn => {
   };
 });
 
+window.resetFloorPm = async (floorKey) => {
+  if (!confirm(`${floorKey} 부품 교체 완료 처리하고 ${floorKey} 예방보전 카운터만 0으로 리셋할까요?\n(원본 동작 이력은 삭제되지 않고 보존됩니다.)`)) return;
+  try {
+    const r = await fetch('/api/pm/reset', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ floor: floorKey })
+    });
+    const res = await r.json();
+    if (res.ok) {
+      pollLogs();
+      pollStats();
+    } else {
+      alert(res.error || 'PM 리셋 실패');
+    }
+  } catch (e) {
+    alert('서버와 통신할 수 없습니다.');
+  }
+};
+
 window.downloadCsv = async () => {
   try {
     const r = await fetch('/api/logs/csv', { method: 'POST' });
@@ -1444,10 +1439,15 @@ window.downloadCsv = async () => {
 };
 
 window.clearDbLogs = async () => {
-  if (!confirm('저장된 모든 동작 이력(DB)을 초기화할까요?')) return;
+  if (!confirm('동작 이력 화면만 비울까요?\n(원본 DB 기록과 하단 층별 예방보전 카운터는 삭제되지 않고 그대로 유지됩니다.)')) return;
   await fetch('/api/logs/clear', { method: 'POST' });
   pollLogs();
   pollStats();
+};
+
+window.restoreDbLogs = async () => {
+  await fetch('/api/logs/restore', { method: 'POST' });
+  pollLogs();
 };
 
 async function pollLogs() {
@@ -1461,7 +1461,10 @@ async function pollLogs() {
 
     const tbody = document.getElementById('logTbody');
     if (!data.rows || data.rows.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px;">기록된 이력이 없습니다.</td></tr>';
+      const emptyMsg = (data.since_id > 0 && data.total_count > 0)
+        ? `화면을 비웠습니다. 새 동작부터 표시됩니다. (원본 DB ${data.total_count}건 보존 중)`
+        : '기록된 이력이 없습니다.';
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px;">${emptyMsg}</td></tr>`;
       return;
     }
     tbody.innerHTML = data.rows.map(row => {
@@ -1474,7 +1477,9 @@ async function pollLogs() {
         <td style="color:var(--accent);font-family:Consolas,monospace;">${row.freq}</td>
       </tr>`;
     }).join('');
-  } catch (e) {}
+  } catch (e) {
+    console.error('[pollLogs 오류]', e);
+  }
 }
 
 async function pollStats() {
@@ -1486,6 +1491,8 @@ async function pollStats() {
     document.getElementById('pmErr').textContent = `${s.total_errors}건`;
     document.getElementById('pmLastErr').textContent = s.last_error_ts;
 
+    const baselines = s.baselines || {};
+    const customFloors = [];
     const maxVal = Math.max(
       1,
       ...Object.values(s.arrivals || {}),
@@ -1501,8 +1508,22 @@ async function pollStats() {
       document.getElementById(`bar_ext_${key}`).style.width = `${(e / maxVal) * 100}%`;
       document.getElementById(`bar_int_${key}`).style.width = `${(i / maxVal) * 100}%`;
       document.getElementById(`bar_txt_${key}`).textContent = `${a} / ${e} / ${i}`;
+
+      const bTs = baselines[key] || '1970-01-01 00:00:00';
+      const isReset = !bTs.startsWith('1970-01-01');
+      const rowEl = document.getElementById(`pm_row_${key}`);
+      if (rowEl) {
+        rowEl.title = isReset ? `${key} 교체 기준: ${bTs}` : `${key} 교체 기준: 전체 이력`;
+      }
+      if (isReset) {
+        customFloors.push(`${key}(${bTs.slice(11, 16)})`);
+      }
     }
-  } catch (e) {}
+    document.getElementById('pmBaseInfo').textContent =
+      customFloors.length > 0 ? `기준 갱신: ${customFloors.join(', ')}` : '층별 교체 기준: 전체 이력';
+  } catch (e) {
+    console.error('[pollStats 오류]', e);
+  }
 }
 
 const RUN_MAP = { 0: '대기', 1: '상승 운행', 2: '하강 운행', 3: '도착', 8: '점검 운전', 9: '에러' };
@@ -1518,19 +1539,19 @@ async function pollState() {
     document.getElementById('errText').textContent = st.error || '';
 
     const bits = st.bits || [];
-    const d0 = st.D['0'] ?? 10;
+    const d0 = Number(st.D?.['0'] ?? 10);
     const fl = Math.max(1, Math.min(6, Math.round(d0 / 10)));
     document.getElementById('d0Text').textContent = `D0: ${d0} (${fl}F)`;
     document.getElementById('stFloor').textContent = `${fl}F`;
-    document.getElementById('stRun').textContent = RUN_MAP[st.D['10']] || `코드 ${st.D['10']}`;
+    document.getElementById('stRun').textContent = RUN_MAP[st.D?.['10']] || `코드 ${st.D?.['10']}`;
 
     const moving = !!(bits[0] || bits[1]);
-    const liveHz = moving ? ((st.D['1005'] || 0) / 100) : 0.0;
+    const liveHz = moving ? (Number(st.D?.['1005'] || 0) / 100) : 0.0;
     document.getElementById('stFreq').textContent = `${liveHz.toFixed(1)} Hz`;
 
-    document.getElementById('vfdHi').textContent = `${((st.D['1000'] ?? 4000) / 100).toFixed(1)} Hz`;
-    document.getElementById('vfdLo').textContent = `${((st.D['1001'] ?? 1000) / 100).toFixed(1)} Hz`;
-    document.getElementById('vfdMaint').textContent = `${((st.D['1006'] ?? 500) / 100).toFixed(1)} Hz`;
+    document.getElementById('vfdHi').textContent = `${(Number(st.D?.['1000'] ?? 4000) / 100).toFixed(1)} Hz`;
+    document.getElementById('vfdLo').textContent = `${(Number(st.D?.['1001'] ?? 1000) / 100).toFixed(1)} Hz`;
+    document.getElementById('vfdMaint').textContent = `${(Number(st.D?.['1006'] ?? 500) / 100).toFixed(1)} Hz`;
 
     const floorFloat = Math.max(1.0, Math.min(6.0, d0 / 10.0));
     trendBuf.push({ hz: liveHz, floor: floorFloat });
@@ -1545,7 +1566,7 @@ async function pollState() {
 
     const clampedD0 = Math.max(10, Math.min(60, d0));
     targetCarY = FLOOR_Y_MIN + ((clampedD0 - 10) / 50) * (FLOOR_Y_MAX - FLOOR_Y_MIN);
-    targetDoorOpen = (bits[234] || bits[236] || bits[197] || st.D['9'] === 1) ? 1.0 : 0.0;
+    targetDoorOpen = (bits[234] || bits[236] || bits[197] || Number(st.D?.['9']) === 1) ? 1.0 : 0.0;
 
     for (let f = 1; f <= 6; f++) {
       const lo = !!bits[160 + (f - 1) * 2 + 1];
@@ -1558,7 +1579,6 @@ async function pollState() {
       if (mHi?.material) mHi.material.emissive.setHex(hi ? 0x00ff66 : 0x000000);
     }
 
-    // 카 내부 래치(M30~35 = 48~53) 또는 층 통합 요청(M40~45 = 64~69) 반영
     for (let f = 1; f <= 6; f++) {
       const active = !!bits[47 + f] || !!bits[63 + f];
       const el = document.getElementById(`fbtn_${f}`);
@@ -1578,11 +1598,14 @@ async function pollState() {
     if (parts.emg?.material) {
       parts.emg.material.emissive.setHex(emg && (Math.floor(Date.now() / 300) % 2 === 0) ? 0xff1111 : 0x000000);
     }
-  } catch (e) {}
+  } catch (e) {
+    console.error('[pollState 오류]', e);
+  }
 }
 setInterval(pollState, 180);
 setInterval(pollLogs, 1200);
 setInterval(pollStats, 2000);
+pollState();
 pollLogs();
 pollStats();
 
@@ -1714,7 +1737,6 @@ class Handler(BaseHTTPRequestHandler):
             bit = int(body.get("bit", -1))
             ok = worker.write_bit(bit, 1)
             if ok:
-                # 층 호출(17~22)은 track_state_changes()에서 HMI·웹 통합 감지하므로 중복 로그 제외
                 if not (17 <= bit <= 22):
                     add_log("제어", f"{BIT_LABELS.get(bit, f'비트 {bit}')} 입력")
                 if state["mode"] == "plc":
@@ -1741,6 +1763,14 @@ class Handler(BaseHTTPRequestHandler):
             if ok and first_press:
                 add_log("제어", f"{BIT_LABELS.get(bit, f'비트 {bit}')} 누름 시작")
             self._send(200, "application/json", json.dumps({"ok": ok}).encode())
+        elif self.path == "/api/pm/reset":
+            fl_key = normalize_floor_key(body.get("floor"))
+            if not fl_key:
+                self._send(400, "application/json; charset=utf-8", b'{"ok":false,"error":"invalid floor"}')
+                return
+            reset_ts = reset_floor_pm(fl_key)
+            payload = json.dumps({"ok": True, "floor": fl_key, "reset_ts": reset_ts}, ensure_ascii=False).encode("utf-8")
+            self._send(200, "application/json; charset=utf-8", payload)
         elif self.path == "/api/logs/csv":
             csv_bytes = export_logs_csv()
             os.makedirs(DOCS_DIR, exist_ok=True)
@@ -1752,7 +1782,11 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.dumps({"ok": True, "filename": ts_name, "path": save_path}, ensure_ascii=False).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", payload)
         elif self.path == "/api/logs/clear":
-            clear_logs()
+            since_id = clear_log_view()
+            payload = json.dumps({"ok": True, "since_id": since_id}).encode("utf-8")
+            self._send(200, "application/json", payload)
+        elif self.path == "/api/logs/restore":
+            restore_log_view()
             self._send(200, "application/json", b'{"ok":true}')
         else:
             self._send(404, "application/json", b'{"ok":false}')
