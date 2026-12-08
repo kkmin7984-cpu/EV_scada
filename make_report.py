@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 make_report.py
-scada_history.db를 분석해 엑셀에서 바로 열리는 일일 가동 보고서(CSV)를 생성합니다.
-- 총 도착 운행 횟수, 에러 횟수, 정상 가동률(%), 에러율(%)
+scada_history.db를 분석해 엑셀에서 바로 열리는 일일/누적 가동 보고서(CSV)를 docs 폴더에 생성합니다.
+- 총 도착 운행 횟수, 외부 물리 호출(P40~P49), 내부 호출(M11~M16), 에러 횟수, 정상 가동률(%), 에러율(%)
 - 평균 주행 사이클 타임(출발 -> 도착 소요 시간)
-- 1F~6F 층별 도착 및 호출 빈도
+- 1F~6F 층별 도착 · 외부 물리 호출 · 내부 호출 빈도
 """
 import csv
 import os
@@ -13,6 +13,7 @@ from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "scada_history.db")
+DOCS_DIR = os.path.join(BASE_DIR, "docs")
 
 
 def generate_report(target_date: str | None = None):
@@ -43,7 +44,8 @@ def generate_report(target_date: str | None = None):
         return
 
     arrivals = {f"{f}F": 0 for f in range(1, 7)}
-    calls = {f"{f}F": 0 for f in range(1, 7)}
+    ext_calls = {f"{f}F": 0 for f in range(1, 7)}
+    int_calls = {f"{f}F": 0 for f in range(1, 7)}
     door_opens = 0
     error_cnt = 0
     cycle_times: list[float] = []
@@ -66,20 +68,26 @@ def generate_report(target_date: str | None = None):
         elif cat == "제어":
             for f in range(1, 7):
                 if msg.startswith(f"{f}층 호출"):
-                    calls[f"{f}F"] += 1
+                    if "[외부" in msg:
+                        ext_calls[f"{f}F"] += 1
+                    else:
+                        int_calls[f"{f}F"] += 1
         elif cat == "도어" and "열림" in msg:
             door_opens += 1
         elif cat == "에러":
             error_cnt += 1
 
     total_runs = sum(arrivals.values())
+    total_ext = sum(ext_calls.values())
+    total_int = sum(int_calls.values())
     denom = total_runs + error_cnt
     uptime_pct = (total_runs / denom * 100.0) if denom > 0 else 100.0
     error_pct = (error_cnt / denom * 100.0) if denom > 0 else 0.0
     avg_cycle = (sum(cycle_times) / len(cycle_times)) if cycle_times else 0.0
 
+    os.makedirs(DOCS_DIR, exist_ok=True)
     out_name = f"daily_report_{label.replace('-', '')}.csv"
-    out_path = os.path.join(BASE_DIR, out_name)
+    out_path = os.path.join(DOCS_DIR, out_name)
 
     # 엑셀 한글 깨짐 방지를 위해 UTF-8 BOM(\ufeff) 포함 저장
     with open(out_path, "w", encoding="utf-8-sig", newline="") as f:
@@ -91,6 +99,8 @@ def generate_report(target_date: str | None = None):
 
         w.writerow(["1. 핵심 설비 지표 (KPI)", "수치", "비고"])
         w.writerow(["총 도착 운행 횟수", f"{total_runs} 회", "정상 정위치 완료 기준"])
+        w.writerow(["외부 물리 호출 횟수", f"{total_ext} 회", "승강장 버튼(P40~P49) 접점 노후화 지표"])
+        w.writerow(["내부 호출 횟수", f"{total_int} 회", "HMI·웹 SCADA(M11~M16) 목적지 호출"])
         w.writerow(["도어 누적 개폐 횟수", f"{door_opens} 회", "공압 실린더/솔밸브 예방보전 지표"])
         w.writerow(["에러 / 비상정지 건수", f"{error_cnt} 건", "비상정지(P4F), 문열림(D12=2) 등"])
         w.writerow(["정상 가동률", f"{uptime_pct:.1f} %", "정상운행 / (정상운행 + 에러)"])
@@ -98,9 +108,11 @@ def generate_report(target_date: str | None = None):
         w.writerow(["평균 주행 사이클 타임", f"{avg_cycle:.2f} 초", f"유효 측정 {len(cycle_times)}건 평균"])
         w.writerow([])
 
-        w.writerow(["2. 층별 가동 통계", "도착 횟수", "호출 횟수"])
+        w.writerow(["2. 층별 가동 통계", "도착 횟수", "외부 물리 호출(P40~49)", "내부 호출(M11~16)", "총 호출 횟수"])
         for fl_key in [f"{f}F" for f in range(1, 7)]:
-            w.writerow([fl_key, arrivals[fl_key], calls[fl_key]])
+            e_cnt = ext_calls[fl_key]
+            i_cnt = int_calls[fl_key]
+            w.writerow([fl_key, arrivals[fl_key], e_cnt, i_cnt, e_cnt + i_cnt])
         w.writerow([])
 
         w.writerow(["3. 상세 동작 로그 (원본)"])
@@ -108,9 +120,13 @@ def generate_report(target_date: str | None = None):
         w.writerows(rows)
 
     print(f"[완료] 가동 보고서 생성됨: {out_path}")
-    print(f"  - 운행: {total_runs}회 | 에러: {error_cnt}건 | 가동률: {uptime_pct:.1f}% | 평균 주행: {avg_cycle:.2f}초")
+    print(
+        f"  - 운행: {total_runs}회 | 외부호출: {total_ext}회 | 내부호출: {total_int}회 "
+        f"| 에러: {error_cnt}건 | 가동률: {uptime_pct:.1f}% | 평균 주행: {avg_cycle:.2f}초"
+    )
 
 
 if __name__ == "__main__":
-    # 오늘 날짜 보고서 생성 (전체 DB 기준은 generate_report("") 로 호출)
+    # 오늘 날짜 보고서 및 전체 누적 보고서를 docs 폴더에 생성
     generate_report()
+    generate_report("")
